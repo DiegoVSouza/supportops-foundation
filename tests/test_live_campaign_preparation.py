@@ -28,6 +28,10 @@ _ALLOCATION = _execution.allocation_for(_POLICY)
 PRIMARY = _ALLOCATION["primary"]
 FUNDED = _ALLOCATION["scope"][1]
 GLOBAL_REQUESTS = _POLICY["campaign_caps"]["requests"]
+needs_ledger = pytest.mark.skipif(
+    not (ROOT.parents[1] / ".runtime/llm-live-readiness/ledger-references.json").is_file(),
+    reason="lab integration test: reads the private accounting ledgers, which are never published",
+)
 DEV_CALLS = sum(case["split"] == "development" for case in CASES) * CONFIG["trials"]
 FINAL_CALLS = sum(case["split"] == "holdout" for case in CASES) * CONFIG["trials"]
 
@@ -88,6 +92,7 @@ def test_code_first_grader_rejects_truncated_json() -> None:
         json.loads('{"decision":{"category":"billing",')
 
 
+@needs_ledger
 def test_dry_run_fails_closed_on_uncommitted_candidate_sources(monkeypatch, capsys) -> None:
     from scripts import campaign_execution, run_live_campaign
 
@@ -121,6 +126,7 @@ def test_dry_run_reports_stage_reservations(stage, case_count, trial_count, call
     assert plan["confirmation_max_output_tokens"] == 20 * 3 * 256
 
 
+@needs_ledger
 @pytest.mark.parametrize(
     "audit",
     [[], [("prepared", {})], [("prepared", {}), ("applied", {"projects": {}})]],
@@ -140,6 +146,7 @@ def test_applied_allocation_rejects_unapplied_or_wrong_identity_migration(monkey
         applied_allocation(ROOT)
 
 
+@needs_ledger
 def test_applied_dry_run_allocation_reconciles_ledgers_without_reusing_history(monkeypatch) -> None:
     from scripts import campaign_execution
     from scripts.run_live_campaign import applied_allocation, summarize
@@ -176,7 +183,10 @@ def test_applied_dry_run_allocation_reconciles_ledgers_without_reusing_history(m
     ):
         assert allocation["other_operation_allocations"][name]["total"] == operating
         assert allocation["remaining_capacity_by_project"][name]["primary_total"] == primary
-        assert allocation["remaining_capacity_by_project"][name]["primary_consumed"] == 0
+        # Real campaigns spend this capacity over time, so check the balance, not a frozen zero.
+        capacity = allocation["remaining_capacity_by_project"][name]
+        assert 0 <= capacity["primary_consumed"] <= primary
+        assert capacity["primary_remaining"] == primary - capacity["primary_consumed"]
     p01 = allocation["p01_operation_allocation"]
     assert p01["total"] == 12 + 4 and p01["used"] == 8
     assert p01["logical_reserved_calls_retained"] == 16
@@ -188,6 +198,13 @@ def test_applied_dry_run_allocation_reconciles_ledgers_without_reusing_history(m
     assert p04["logical_unreserved_calls"] == 3
     assert p04["further_execution_authorized"] is False
     accounted = int(allocation["provider_ledger_usage"]["total_accounted"]["requests"])
+    capacities = allocation["remaining_capacity_by_project"]
+    assert accounted == (
+        sum(row["primary_consumed"] for row in capacities.values())
+        + allocation["p00_operation_allocation"]["used"]
+        + p01["used"]
+        + sum(row["used"] for row in allocation["other_operation_allocations"].values())
+    )
     assert report["candidate"]["global_remaining"] == {
         "requests": GLOBAL_REQUESTS - accounted,
         "primary_requests": GLOBAL_REQUESTS
@@ -264,11 +281,8 @@ def test_applied_dry_run_allocation_reconciles_ledgers_without_reusing_history(m
         "output": FINAL_CALLS * 256,
     }
     assert report["c2_scope"]["other_project_primary_remaining"] == {
-        "p01": 744,
-        "p02": 246,
-        "p03": 96,
-        "p04": 558,
-        "p05": 1464,
+        name: total - capacities[name]["primary_consumed"]
+        for name, total in {"p01": 744, "p02": 246, "p03": 96, "p04": 558, "p05": 1464}.items()
     }
     assert report["c2_scope"]["other_project_confirmations_protected"] == {
         "p01": 240,
@@ -285,6 +299,7 @@ def test_applied_dry_run_allocation_reconciles_ledgers_without_reusing_history(m
     assert report["candidate"]["billing"].startswith("UNKNOWN")
 
 
+@needs_ledger
 def test_dry_run_rejects_unallocated_development_campaign_id() -> None:
     result = subprocess.run(
         [
@@ -309,6 +324,7 @@ def test_dry_run_rejects_unallocated_development_campaign_id() -> None:
     assert report["credentials_read"] is False
 
 
+@needs_ledger
 def test_generation_is_incomplete_without_creating_a_provider_client(capsys, monkeypatch) -> None:
     from scripts import campaign_execution
     from scripts.run_live_campaign import main
@@ -325,6 +341,7 @@ def test_generation_is_incomplete_without_creating_a_provider_client(capsys, mon
     assert report["credentials_read"] is False
 
 
+@needs_ledger
 def test_clean_candidate_still_requires_explicit_generation_opt_in(capsys, monkeypatch):
     from scripts import campaign_execution
     from scripts.run_live_campaign import main
